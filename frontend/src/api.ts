@@ -13,13 +13,20 @@ export type Item = {
   display_order: number;
   is_active: boolean;
   is_visible: boolean;
+  allowed_roles?: string[];
   required_permissions: string[];
   children: Item[];
   description: string;
 };
 export type Tree = { revision: number; published: number; items: Item[] };
-export type Role = { version: number; role: string; permissions: string[] };
-export type User = Role & { username: string };
+export type Role = {
+  builtin: boolean;
+  version: number;
+  role: string;
+  permissions: string[];
+};
+export type Person = { username: string; version: number; roles: string[] };
+export type User = Person & { permissions: string[] };
 export const api = axios.create({ baseURL: "/api/v1", timeout: 15000 });
 export const client = new QueryClient({
   defaultOptions: { queries: { retry: false } },
@@ -48,17 +55,22 @@ export function message(e: unknown) {
     ? String(e.response?.data.detail ?? e.message)
     : "Request failed";
 }
-export function useData<T>(path: string, group: string, enabled = true) {
+export function useData<T>(
+  path: string,
+  group: string,
+  enabled = true,
+  scope = "",
+) {
   return useQuery<T>({
-    queryKey: [path, group],
+    queryKey: [path, group, scope],
     queryFn: async () => (await api.get(path, { params: { group } })).data,
     enabled,
     refetchInterval: 30000,
   });
 }
-export function useTree(group: string, draft: boolean) {
+export function useTree(group: string, draft: boolean, scope = "") {
   const path = draft ? "/menus/tree" : "/public/tree";
-  const result = useData<Tree>(path, group);
+  const result = useData<Tree>(path, group, true, scope);
   useEffect(() => {
     const src = new EventSource(
       "/api/v1/events?group=" + encodeURIComponent(group) + "&draft=" + draft,
@@ -66,12 +78,12 @@ export function useTree(group: string, draft: boolean) {
     src.onmessage = (e) => {
       if (
         JSON.parse(e.data).version !==
-        client.getQueryData<Tree>([path, group])?.revision
+        client.getQueryData<Tree>([path, group, scope])?.revision
       )
         client.invalidateQueries({ queryKey: [path, group] });
     };
     return () => src.close();
-  }, [group, draft]);
+  }, [group, draft, scope]);
   return result;
 }
 export function flat(items: Item[]): Item[] {

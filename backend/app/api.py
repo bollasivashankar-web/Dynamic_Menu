@@ -8,7 +8,8 @@ from starlette.concurrency import run_in_threadpool
 
 from . import store as s
 from . import tree as t
-from .auth import Model, Name, current, optional, require
+from .auth import current, optional, require
+from .policy import Model, Name
 from .service import Event, MenuService, Result, depth
 
 router = APIRouter()
@@ -42,9 +43,16 @@ class Dashboard(Model):
     max_depth: int
 
 
+def readable_rows(m, user, snapshot=None, *, active=False):
+    rows = m.rows(snapshot)
+    if user.is_admin and not active:
+        return rows
+    return t.filter_menu_by_permissions(rows, user.permissions, user.roles)
+
+
 @router.get("/admin/dashboard")
 def dashboard(m: Svc, u=read) -> Dashboard:
-    rows = m.rows()
+    rows = readable_rows(m, u)
     return Dashboard(
         revision=m.rev,
         published=m.head["published"],
@@ -57,14 +65,15 @@ def dashboard(m: Svc, u=read) -> Dashboard:
 
 @router.get("/menus")
 def menus(m: Svc, active: bool = False, u=read) -> list[t.Node]:
-    rows = m.rows()
-    return t.filter_menu_by_permissions(rows, u.permissions) if active else rows
+    return readable_rows(m, u, active=active)
 
 
 @router.get("/menus/tree")
 def draft(m: Svc, u=read) -> Tree:
     return Tree(
-        revision=m.rev, published=m.head["published"], items=t.build_menu_tree(m.rows())
+        revision=m.rev,
+        published=m.head["published"],
+        items=t.build_menu_tree(readable_rows(m, u)),
     )
 
 
@@ -124,7 +133,7 @@ def release(m: Svc, version_id: int, u=read) -> Tree:
     return Tree(
         revision=version_id,
         published=version_id,
-        items=t.build_menu_tree(m.rows(m.history(version_id)["snapshot"])),
+        items=t.build_menu_tree(readable_rows(m, u, m.history(version_id)["snapshot"])),
     )
 
 
@@ -135,11 +144,15 @@ def rollback(m: Svc, r: Rev, version_id: int, u=require("menu.rollback")) -> Res
 
 @router.get("/menus/{menu_id}")
 def get(m: Svc, menu_id: t.Id, u=read) -> t.Node:
-    return t.find(m.rows(), menu_id)
+    return t.find(readable_rows(m, u), menu_id)
 
 
 @router.get("/menus/{menu_id}/children")
 def children(m: Svc, menu_id: t.Id, u=read) -> list[t.Node]:
+    if not u.is_admin:
+        rows = readable_rows(m, u)
+        t.find(rows, menu_id)
+        return t.get_menu_children(rows, menu_id)
     if not m.head["draft"]:
         return []
     return s.query(m.head["draft"], "P#" + menu_id + "#")
@@ -147,14 +160,14 @@ def children(m: Svc, menu_id: t.Id, u=read) -> list[t.Node]:
 
 @router.get("/menus/{menu_id}/ancestors")
 def ancestors(m: Svc, menu_id: t.Id, u=read) -> list[t.Node]:
-    rows = m.rows()
+    rows = readable_rows(m, u)
     t.find(rows, menu_id)
     return t.get_menu_ancestors(rows, menu_id)
 
 
 @router.get("/menus/{menu_id}/descendants")
 def descendants(m: Svc, menu_id: t.Id, u=read) -> list[t.Node]:
-    rows = m.rows()
+    rows = readable_rows(m, u)
     t.find(rows, menu_id)
     return t.get_menu_descendants(rows, menu_id)
 
@@ -196,7 +209,6 @@ async def stream(
     request: Request,
     group: Name = "main-navigation",
     draft: bool = False,
-    u=Depends(optional),
 ):
     def check():
         if draft:

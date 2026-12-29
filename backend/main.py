@@ -8,7 +8,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from pydantic import ValidationError
 
-from app import api, auth, store
+from app import access, api, auth, store
 
 app = FastAPI(title="Dynamic Menu", version="1.0")
 origin = os.environ["ORIGIN"]
@@ -68,5 +68,5 @@ def health() -> dict[str, str]:
     return {"status": "ok"}
 
 
-for router in [auth.router, api.router]:
+for router in [auth.router, access.router, api.router]:
     app.include_router(router, prefix="/api/v1")

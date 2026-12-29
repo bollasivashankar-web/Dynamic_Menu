@@ -21,6 +21,7 @@ import {
 } from "lucide-react";
 import { type Item, flat, matchingBranches } from "./api";
 type Props = {
+  filtered?: boolean;
   items: Item[];
   can: (p: string) => boolean;
   edit: (parent: string, item?: Item) => void;
@@ -92,6 +93,9 @@ function Row({
         <div className="grow">
           <strong>{i.title}</strong>
           <small>{i.path}</small>
+          {!!i.allowed_roles?.length && (
+            <small>Roles · {i.allowed_roles.join(", ")}</small>
+          )}
         </div>
         <span
           className={"badge " + (!i.is_active || !i.is_visible ? "off" : "")}
@@ -187,7 +191,9 @@ export function Rows(p: Props) {
           {visible && p.can("menu.reorder")
             ? "Clear search to reorder links"
             : !p.can("menu.reorder")
-              ? "Only administrators can change navigation"
+              ? p.filtered
+                ? "Choose All links to reorder or delete"
+                : "Only administrators can change navigation"
               : p.items.length
                 ? "Drag to reorder or drop on the arrow to nest"
                 : null}

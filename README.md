@@ -28,6 +28,34 @@ Open [sign in](http://127.0.0.1:8080/admin/login), [website](http://127.0.0.1:80
 
 Stop with `docker compose stop`, resume with `docker compose start` or `docker compose up -d`. DynamoDB Local uses a named volume. Removing that volume destroys local data.
 
+## Create an account
+
+Choose [Sign up](http://127.0.0.1:8080/signup) or select **Create account** on the login page. Use a username with 1–64 letters (A–Z, a–z), digits, underscores or hyphens and a password with 8–256 characters. Confirm the password and sign in.
+
+Public registration assigns MEMBER with no grants. Members can view published public pages and change their own passwords. Keep MEMBER permissions empty or registration will pause. Assign another role to individual accounts under Roles if needed. If MEMBER is missing or has permissions, signup links are hidden and the direct signup page explains that registration is unavailable. To resume registration, create MEMBER with no permissions under Permissions.
+
+## Manage menus by role
+
+Admins with menu.read and role.manage can use **Menus → Menu for** to see public visitors or one role at a time. Select a role before adding a link to preselect that audience. Switch to **Preview** to check the same role in the top navigation. Under **Preview → Preview as**, select one role from the dropdown or choose **Public visitors**. The top navigation updates immediately. The selector only changes the view. It does not grant access or change your account.
+
+These are views of one shared tree. Edit a shared link once to update every audience. For different destinations or labels, create separate links with distinct slugs and audiences. Use **All links** for reordering and deletion. **Publish** publishes the entire draft across roles.
+
+## Show a link to multiple roles
+
+In Menus, add or edit a link and open **Visible to roles**. Check MEMBER and EDITOR to show it to either role. Include ADMIN or SUPER_ADMIN if they should also see the published link. Leave all roles unchecked to remove the role restriction. Existing links default to no role restriction.
+
+**Required permissions** still requires every checked permission. Each ancestor must be visible to the same user. Save the draft, check Preview as your own role, then publish. Changing the audience does not grant editing rights or protect a separate destination API. Under **Roles**, expand a username, select one or more roles and choose **Save roles**. The user gets the union of those permissions. For example, a MEMBER + VIEWER account can see a MEMBER parent and its VIEWER child. Removing either role hides the child. Users still need ADMIN or SUPER_ADMIN and the relevant permission to modify menus. Only authorized administrators with role.manage and permission.manage can assign roles. Self-assignment and changes to SUPER_ADMIN are blocked.
+
+The API accepts a list in `roles` when updating a user. Include the current version. Legacy single-role accounts and requests using `role` remain supported. Refresh an open page to see changes immediately or wait for the next 30-second refresh.
+
+## Delete a user
+
+In **Roles**, expand the username, select **Delete user** and confirm. This removes the account and invalidates its sessions. It does not delete menus, role definitions or historical audit records. A version marker remains for the username so old requests cannot affect a replacement account. The username can be registered again. You cannot delete yourself or a SUPER_ADMIN. Deletion requires an administrator with both role.manage and permission.manage.
+
+## Delete a role
+
+In **Permissions**, expand the role, choose **Delete role** and confirm its name. Only SUPER_ADMIN is protected. Deleted roles stay deleted after restarts. Deleting MEMBER pauses signup until you recreate MEMBER with no permissions. Remove assignments under **Roles** and replace the role in any draft or published menus first. Keep the intended audience restricted when replacing a role. Publish changes to remove live references. A rollback that needs a missing role is blocked.
+
 ## Development and testing
 
 Use Python 3.12 and Node 24+ with npm. Keep .env as above. Start in the repository root. Development Vite uses 5173 and proxies to 8000. The Compose web and API pair use 8080 and 8010.
@@ -69,10 +97,15 @@ Visit http://127.0.0.1:5173/ for the public menu. Choose Sign in to open the wor
 |---|---|
 | backend/main.py | FastAPI application, CORS, errors, request logging, health |
 | backend/app/auth.py | Argon2, JWT rotation, session revocation, RBAC and bootstrap |
+| backend/app/access.py | Role grants, assignments and protected user and role changes |
+| backend/app/policy.py | Shared field types, permission names and initial role definitions |
 | backend/app/tree.py | Pydantic contracts and hierarchy algorithms |
 | backend/app/api.py | Versioned routes and SSE |
 | backend/app/service.py | Drafts, publication, cache, snapshots and audit |
 | backend/app/store.py | Boto3 repository and table provisioning |
+| frontend/src/main.tsx | Session state, public routes and lazy loading of the workspace |
+| frontend/src/Account.tsx | Signup, login and password changes |
+| frontend/src/Admin.tsx and MenuPreview.tsx | Workspace actions and role-filtered previews |
 | frontend/src | React, TypeScript, Tailwind, Query, Axios, dnd-kit, React Hook Form, Zod, Lucide and React Router |
 | backend/tests, frontend/src/menu.test.tsx, frontend/e2e | pytest, Vitest/Testing Library, Playwright |
 | infrastructure, docker-compose.yml | IAM template and local services |

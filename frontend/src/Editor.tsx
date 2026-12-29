@@ -17,6 +17,7 @@ export const schema = z
     target: z.enum(["_self", "_blank"]),
     is_active: z.boolean(),
     is_visible: z.boolean(),
+    allowed_roles: z.array(z.string()).optional(),
     required_permissions: z.array(z.string()),
   })
   .refine(
@@ -29,17 +30,24 @@ export const schema = z
       message: "Enter a local path or HTTPS URL matching the link type",
     },
   );
-export type Selection = { item?: Item; parent: string; revision: number };
+export type Selection = {
+  audience?: string;
+  item?: Item;
+  parent: string;
+  revision: number;
+};
 export function Editor({
   selection,
   items,
   permissions,
+  roles,
   close,
   save,
 }: {
   selection: Selection;
   items: Item[];
   permissions: string[];
+  roles?: string[];
   close: () => void;
   save: (body: unknown) => void;
 }) {
@@ -65,6 +73,7 @@ export function Editor({
           display_order: lastPosition(parent),
           is_active: true,
           is_visible: true,
+          allowed_roles: selection.audience ? [selection.audience] : [],
           required_permissions: [],
           icon: "",
           description: "",
@@ -170,6 +179,30 @@ export function Editor({
         <label>
           <input type="checkbox" {...register("is_visible")} /> Visible
         </label>
+        <details className="wide" open={!!selection.audience}>
+          <summary>
+            Visible to roles ({watch("allowed_roles")?.length || "All"})
+          </summary>
+          <small>
+            Any selected role can see this link. Leave all unchecked for
+            everyone. Parent visibility and required permissions still apply.
+          </small>
+          {roles?.map((role) => (
+            <label key={role}>
+              <input
+                type="checkbox"
+                value={role}
+                {...register("allowed_roles")}
+              />{" "}
+              {role}
+            </label>
+          ))}
+          {!roles && (
+            <small>
+              Role list unavailable. Existing access rules will be kept.
+            </small>
+          )}
+        </details>
         <details className="wide">
           <summary>Required permissions</summary>
           {permissions.map((p) => (

@@ -11,7 +11,7 @@ import pytest
 from fastapi import HTTPException
 from fastapi.testclient import TestClient
 
-from app import auth, service, tree
+from app import access, auth, service, tree
 from app import store as s
 from main import app
 
@@ -175,7 +175,7 @@ def test_cache(g):
 @pytest.mark.parametrize("role", ["VIEWER", "EDITOR", "delegated"])
 def test_rbac(g, role):
     if role == "delegated":
-        s.put("ROLE", role, dict(role=role, permissions=auth.permissions), True)
+        s.put("ROLE", role, dict(role=role, permissions=access.permissions), True)
     auth.add_user(role, role, password)
     c = signin(role)
     a = g.add()
@@ -585,3 +585,242 @@ def test_stale_cookie_only_gets_public_links(g):
     assert [r["title"] for r in public["items"]] == ["Public"]
     g.call("/menus/tree", client=visitor, status=401)
     assert visitor.get(prefix + "/events?draft=true").status_code == 401
+
+
+def test_public_signup():
+    c = TestClient(app)
+    url = prefix + "/auth/signup"
+    body = dict(username="new_member", password=password[:8])
+    assert c.post(url, json=body | {"role": "ADMIN"}).status_code == 422
+    assert c.post(url, json=body | {"password": password[:7]}).status_code == 422
+    assert c.post(url, json=body).status_code == 201
+    assert c.post(url, json=body | {"password": password}).status_code == 409
+    result = c.post(prefix + "/auth/login", json=body)
+    assert result.json()["role"] == "MEMBER"
+    assert result.json()["permissions"] == []
+    assert c.get(prefix + "/menus/tree").status_code == 403
+    assert (
+        c.post(prefix + "/menus/publish", headers={"If-Match": "0"}).status_code == 403
+    )
+
+
+def test_multiple_role_audiences(g, admin):
+    viewer = signin("reader")
+    assert viewer.get(prefix + "/menu-roles").status_code == 403
+    assert "VIEWER" in admin.get(prefix + "/menu-roles").json()
+    root = g.add("Team", allowed_roles=["VIEWER", "SUPER_ADMIN"])
+    g.add("Shared", root)
+    g.add("Private", root, allowed_roles=["SUPER_ADMIN"])
+    g.add("Restricted", root, required_permissions=["role.manage"])
+    g.publish()
+    assert g.public() == []
+    assert len(g.call("/public/tree")["items"][0]["children"]) == 3
+    children = g.call("/public/tree", client=viewer)["items"][0]["children"]
+    assert [child["title"] for child in children] == ["Shared"]
+    g.call("/menus/" + root, "patch", {"allowed_roles": ["unknown"]}, 422)
+    g.call("/menus/" + root, "patch", {"allowed_roles": []})
+    assert g.public() == []
+    g.publish()
+    assert [child["title"] for child in g.public()[0]["children"]] == ["Shared"]
+
+
+def test_account_role_union_and_revocation(g, admin):
+    name = "multi_reader"
+    auth.add_user(name, "MEMBER", password)
+    client = signin(name)
+    url = prefix + "/users/" + name
+
+    def assign(roles, version=0):
+        return admin.put(url, json=dict(username=name, roles=roles, version=version))
+
+    assert client.get(prefix + "/auth/me").json()["roles"] == ["MEMBER"]
+    root = g.add("Member", allowed_roles=["MEMBER"])
+    g.add("Child", root, allowed_roles=["VIEWER"], required_permissions=["menu.read"])
+    g.add("Reader", allowed_roles=["MEMBER", "VIEWER"])
+    g.add("Hidden", allowed_roles=["EDITOR"])
+    g.publish()
+
+    def visible():
+        return g.call("/public/tree", client=client)["items"]
+
+    assert visible()[0]["children"] == []
+    for invalid in [[], ["MEMBER", "MEMBER"], ["MEMBER", "unknown"]]:
+        assert assign(invalid).status_code == 422
+    assert assign(["MEMBER", "SUPER_ADMIN"]).status_code == 403
+    assert assign(["MEMBER", "VIEWER"]).status_code == 200
+    assert assign(["ADMIN"]).status_code == 409
+    assert [row["title"] for row in visible()] == ["Member", "Reader"]
+    assert visible()[0]["children"][0]["title"] == "Child"
+    assert client.get(prefix + "/auth/me").json()["permissions"] == ["menu.read"]
+    assert g.public() == []
+    assert assign(["VIEWER", "EDITOR"], 1).status_code == 200
+    assert [r["title"] for r in visible()] == ["Reader", "Hidden"]
+    g.call("/menus/publish", "post", client=client, status=403)
+    assert assign(["MEMBER", "ADMIN"], 2).status_code == 200
+    g.call("/menus/publish", "post", client=client)
+    assert assign(["MEMBER"], 3).status_code == 200
+    g.call("/menus/publish", "post", client=client, status=403)
+    assert client.get(prefix + "/menus/tree").status_code == 403
+    assert (
+        admin.put(
+            prefix + "/users/admin", json=dict(username="admin", roles=["ADMIN"])
+        ).status_code
+        == 403
+    )
+
+
+def test_delete_role_protections(g, admin):
+    name = "TempRole"
+    url = prefix + "/roles/" + name
+    assert (
+        admin.post(prefix + "/roles", json=dict(role=name, permissions=[])).status_code
+        == 201
+    )
+
+    def remove(c=admin, version=0):
+        return c.delete(url, params={"version": version}).status_code
+
+    assert remove(signin("reader")) == 403
+    assert admin.delete(prefix + "/roles/SUPER_ADMIN?version=0").status_code == 403
+    assert remove(version=1) == 409
+    auth.add_user("temp_user", "MEMBER", password)
+
+    def set_roles(roles, version):
+        assert (
+            admin.put(
+                prefix + "/users/temp_user",
+                json=dict(username="temp_user", roles=roles, version=version),
+            ).status_code
+            == 200
+        )
+
+    set_roles(["MEMBER", name], 0)
+    assert remove() == 409
+    set_roles(["MEMBER"], 1)
+    root = g.add("Restricted", allowed_roles=[name])
+    assert remove() == 409
+    release = g.publish()
+    g.call("/menus/" + root, "patch", {"allowed_roles": ["ADMIN"]})
+    assert remove() == 409
+    g.publish()
+    assert remove() == 204
+    assert remove() == 404
+    g.call(f"/menus/versions/{release}/rollback", "post", status=409)
+    assert g.public() == []
+
+
+def test_role_delete_race(admin, monkeypatch):
+    name = "RacingRole"
+    access.save_role(name, [], True)
+    original = s.atomic
+
+    def concurrent_assignment(ops):
+        monkeypatch.setattr(s, "atomic", original)
+        auth.add_user("race_account", name, password)
+        original(ops)
+
+    monkeypatch.setattr(s, "atomic", concurrent_assignment)
+    assert admin.delete(prefix + "/roles/" + name + "?version=0").status_code == 409
+    assert auth.profile("race_account").roles == [name]
+
+
+def test_delete_user_revokes_sessions_and_protects_reused_name(admin):
+    name = "temporary_member"
+    auth.add_user(name, "MEMBER", password)
+    url = prefix + "/users/" + name
+    old = signin(name)
+    assert old.delete(url + "?version=0").status_code == 403
+    assert admin.delete(prefix + "/users/admin?version=0").status_code == 403
+    auth.add_user("protected_super", "SUPER_ADMIN", password)
+    assert admin.delete(prefix + "/users/protected_super?version=0").status_code == 403
+    assert admin.delete(url + "?version=5").status_code == 409
+    assert admin.delete(url + "?version=0").status_code == 204
+    assert not s.get("USER", name)
+    assert old.get(prefix + "/auth/me").status_code == 401
+    assert admin.delete(url + "?version=0").status_code == 404
+    assert (
+        old.post(
+            prefix + "/auth/login", json=dict(username=name, password=password)
+        ).status_code
+        == 401
+    )
+    auth.add_user(name, "MEMBER", password)
+    assert old.get(prefix + "/auth/me").status_code == 401
+    assert old.post(prefix + "/auth/refresh").status_code == 401
+    assert admin.delete(url + "?version=0").status_code == 409
+    assert signin(name).get(prefix + "/auth/me").status_code == 200
+
+
+def test_delete_default_roles_and_restart(monkeypatch):
+    monkeypatch.setattr(s, "tenant", "role-removal-" + uuid.uuid4().hex)
+    auth.init()
+    c = signin()
+
+    def remove(role):
+        return c.delete(prefix + "/roles/" + role + "?version=0").status_code
+
+    assert remove("SUPER_ADMIN") == 403
+    for role in auth.defaults.keys() - {"SUPER_ADMIN"}:
+        assert remove(role) == 204
+    auth.init()
+    assert [r["role"] for r in c.get(prefix + "/roles").json()] == ["SUPER_ADMIN"]
+    body = dict(username="newreader", password=password)
+    visitor = TestClient(app)
+    assert visitor.get(prefix + "/auth/status").json() == {
+        "user": None,
+        "signup_enabled": False,
+    }
+    assert c.post(prefix + "/auth/signup", json=body).status_code == 503
+    assert (
+        c.post(prefix + "/roles", json=dict(role="MEMBER", permissions=[])).status_code
+        == 201
+    )
+    assert visitor.get(prefix + "/auth/status").json()["signup_enabled"]
+    assert remove("MEMBER") == 409
+    assert c.post(prefix + "/auth/signup", json=body).status_code == 201
+    assert c.delete(prefix + "/roles/MEMBER?version=1").status_code == 409
+
+
+def test_default_role_used_by_menu(g, admin):
+    g.add("TeamOnly", allowed_roles=["EDITOR"])
+    url = prefix + "/roles/EDITOR?version=0"
+    assert admin.delete(url).status_code == 409
+    g.publish()
+    assert admin.delete(url).status_code == 409
+
+
+def test_role_restricted_workspace(g):
+    viewer = signin("reader")
+    g.add("General")
+    root = g.add("Staff", allowed_roles=["ADMIN"])
+    child = g.add("Internal", root)
+    rev = g.publish()
+    for path in ("/menus/tree", f"/menus/versions/{rev}"):
+        assert [r["title"] for r in g.call(path, client=viewer)["items"]] == ["General"]
+    assert len(g.call("/menus", client=viewer)) == 1
+    for suffix in ("", "/children", "/ancestors", "/descendants"):
+        g.call("/menus/" + child + suffix, status=404, client=viewer)
+    assert len(g.call("/menus/tree")["items"]) == 2
+
+
+@pytest.mark.parametrize("bad_cache", ["{", "[{}]"])
+def test_corrupt_cache_reloads_published_snapshot(g, bad_cache):
+    link = g.add("Live")
+    g.publish()
+    g.call("/menus/" + link, "patch", {"title": "Unpublished"})
+    key = service.cachekey(service.MenuService(g.name).head["live"])
+    service.cache.setex(key, 60, bad_cache)
+    assert g.public()[0]["title"] == "Live"
+    assert g.public()[0]["title"] == "Live"
+    assert service.cache.get(key) != bad_cache
+
+
+def test_revoked_session_returns_guest_status():
+    c = signin()
+    old = c.cookies.get("refresh")
+    c.post(prefix + "/auth/logout")
+    c.cookies.set("refresh", old, path=prefix + "/auth")
+    status = c.get(prefix + "/auth/status")
+    assert status.status_code == 200
+    assert status.json() == {"user": None, "signup_enabled": True}
+    assert c.get(prefix + "/auth/me").status_code == 401

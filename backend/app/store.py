@@ -173,3 +173,48 @@ def stage(group, rows):
         if batch:
             raise HTTPException(503, "Snapshot incomplete")
     return snap
+
+
+def role_guard(roles):
+    # Serialize deletion with new references, including the first use in a new menu.
+    if not set(roles).difference({"SUPER_ADMIN"}):
+        return []
+    ref_id = get("META", "role_refs").get("ref_id")
+    condition = (
+        dict(
+            ConditionExpression="ref_id=:t",
+            ExpressionAttributeValues=encode({":t": ref_id}),
+        )
+        if ref_id
+        else dict(ConditionExpression="attribute_not_exists(pk)")
+    )
+    return [write("META", "role_refs", dict(ref_id=uid()), **condition)]
+
+
+def checked_delete(partition, identifier, version, guard):
+    atomic(
+        [
+            *guard,
+            {
+                "Delete": dict(
+                    TableName=table,
+                    Key=key(partition, identifier),
+                    **version_check(version),
+                )
+            },
+        ]
+    )
+
+
+def version_check(version):
+    return dict(
+        ConditionExpression="attribute_exists(pk) AND (#v=:v OR (attribute_not_exists(#v) AND :v=:zero))",
+        ExpressionAttributeNames={"#v": "version"},
+        ExpressionAttributeValues=encode({":v": version, ":zero": 0}),
+    )
+
+
+def checked_update(partition, identifier, row, version, *, guard=()):
+    row = row | {"version": version + 1}
+    atomic([*guard, write(partition, identifier, row, **version_check(version))])
+    return row

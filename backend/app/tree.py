@@ -5,7 +5,7 @@ from urllib.parse import urlsplit
 from fastapi import HTTPException
 from pydantic import Field, HttpUrl, TypeAdapter, create_model, model_validator
 
-from .auth import Model, permissions
+from .policy import Model, Name, permissions
 
 Id = Annotated[
     str,
@@ -36,6 +36,7 @@ class Input(Position):
     description: str = Field(default="", max_length=5000)
     is_active: bool = True
     is_visible: bool = True
+    allowed_roles: list[Name] = Field(default_factory=list, max_length=100)
     required_permissions: list[str] = Field(default_factory=list, max_length=20)
 
     @model_validator(mode="after")
@@ -132,13 +133,18 @@ def validate_menu_hierarchy(rows, depth):
             heights[child] = height
 
 
-def grouped(rows, grants=None):
+def grouped(rows, grants=None, roles=()):
     groups = defaultdict(list)
+    assigned = set(roles)
     allowed = set(grants) if grants is not None else None
     for row in rows:
         if allowed is not None and not (
             row["is_active"]
             and row["is_visible"]
+            and (
+                not row.get("allowed_roles")
+                or not assigned.isdisjoint(row["allowed_roles"])
+            )
             and allowed.issuperset(row["required_permissions"])
         ):
             continue
@@ -160,8 +166,8 @@ def get_menu_ancestors(rows, id):
     return result[::-1]
 
 
-def get_menu_descendants(rows, id, grants=None):
-    groups = grouped(rows, grants)
+def get_menu_descendants(rows, id, grants=None, roles=()):
+    groups = grouped(rows, grants, roles)
 
     def walk(parent):
         for node in groups.get(parent, ()):
@@ -171,8 +177,8 @@ def get_menu_descendants(rows, id, grants=None):
     return list(walk(id))
 
 
-def build_menu_tree(rows, grants=None):
-    groups = grouped(rows, grants)
+def build_menu_tree(rows, grants=None, roles=()):
+    groups = grouped(rows, grants, roles)
 
     def walk(parent):
         return [r | {"children": walk(r["menu_id"])} for r in groups.get(parent, ())]
@@ -180,8 +186,8 @@ def build_menu_tree(rows, grants=None):
     return walk(None)
 
 
-def filter_menu_by_permissions(rows, grants):
-    return get_menu_descendants(rows, None, grants)
+def filter_menu_by_permissions(rows, grants, roles=()):
+    return get_menu_descendants(rows, None, grants, roles)
 
 
 def normalize(siblings):

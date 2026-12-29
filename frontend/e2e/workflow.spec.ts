@@ -17,6 +17,9 @@ test("manage, drag, publish and stream a real tree", async ({
   const button = (name: string) =>
     page.getByRole("button", { name, exact: true });
   await button("Sign in").click();
+  await expect(page.getByRole("button", { name: "Add link" })).toBeVisible();
+  await expect(page.getByLabel("Navigation group")).toHaveCount(0);
+  await expect(button("New group")).toHaveCount(0);
   async function add(title: string, parent?: string) {
     await button(parent ? "Add under " + parent : "Add link").click();
     await page.getByLabel("Title").fill(title);
@@ -125,7 +128,6 @@ test("manage, drag, publish and stream a real tree", async ({
   await expect(page.locator("#sections button")).toHaveCount(6);
   for (const label of [
     "Add link",
-    "New group",
     "Publish",
     "Edit Delta",
     "Toggle Delta",
@@ -161,13 +163,40 @@ test("create a custom role and change grants", async ({ page }) => {
   await page.getByLabel("Password").fill(process.env.ADMIN_PASSWORD!);
   await page.getByRole("button", { name: "Sign in" }).click();
   await page.getByRole("button", { name: "Permissions" }).click();
+  const builtin = page.locator("details").filter({ hasText: "CUSTOM_ROLE" });
+  await builtin.locator("summary").click();
+  page.once("dialog", (d) => d.accept());
+  await builtin.getByRole("button", { name: "Delete role" }).click();
+  await expect(builtin).toHaveCount(0);
+  const protectedRole = page
+    .locator("details")
+    .filter({ hasText: "SUPER_ADMIN" });
+  await protectedRole.locator("summary").click();
+  await expect(
+    protectedRole.getByRole("button", { name: "Delete role" }),
+  ).toHaveCount(0);
   await page.getByPlaceholder("Custom role name").fill("QA_REVIEW");
   await page.getByRole("button", { name: "Create role" }).click();
   const detail = page.locator("details").filter({ hasText: "QA_REVIEW" });
   await detail.locator("summary").click();
   await detail.getByLabel("menu.read").check();
   await detail.getByRole("button", { name: "Update grants" }).click();
-  await expect(detail.locator("summary")).toContainText("1 permissions");
+  const summary = detail.locator("summary");
+  await expect(summary).toContainText("1 permissions");
+  await summary.click();
+  const remove = detail.getByRole("button", { name: "Delete role" });
+  page.once("dialog", (d) => d.dismiss());
+  await remove.click();
+  await expect(summary).toBeVisible();
+  page.once("dialog", (d) => d.accept());
+  await remove.click();
+  await expect(summary).toHaveCount(0);
+  await page.reload();
+  await page.getByRole("button", { name: "Permissions" }).click();
+  await expect(
+    page.getByText("SUPER_ADMIN", { exact: false }).first(),
+  ).toBeVisible();
+  await expect(summary).toHaveCount(0);
 });
 
 test("change own password in Settings and sign back in", async ({ page }) => {
@@ -189,4 +218,146 @@ test("change own password in Settings and sign back in", async ({ page }) => {
   ).toBeVisible();
   await login(next);
   await expect(page.getByRole("button", { name: "Settings" })).toBeVisible();
+});
+
+test("create an account and sign in read-only", async ({ page }) => {
+  await page.goto("/");
+  await page.getByRole("link", { name: "Sign up" }).click();
+  const username = "new-member";
+  const password = process.env.ADMIN_PASSWORD!.slice(0, 10);
+  await page.getByLabel("Username").fill(username);
+  await page.getByLabel("Password", { exact: true }).fill(password);
+  await page.getByLabel("Confirm password").fill(password + "x");
+  const create = page.getByRole("button", { name: "Create account" });
+  await create.click();
+  await expect(page.getByRole("alert")).toHaveText("Passwords do not match");
+  await page.getByLabel("Confirm password").fill(password);
+  await create.click();
+  await expect(
+    page.getByText("Account created. Sign in to continue."),
+  ).toBeVisible();
+  await page.getByLabel("Username").fill(username);
+  await page.getByLabel("Password", { exact: true }).fill(password);
+  await page.getByRole("button", { name: "Sign in" }).click();
+  await expect(page.getByText("Read only", { exact: true })).toBeVisible();
+  await expect(page.getByRole("button", { name: "Add link" })).toBeDisabled();
+});
+
+test("publish one link for two roles without exposing it to guests", async ({
+  page,
+  browser,
+}) => {
+  page.on("dialog", (d) => d.accept());
+  await page.goto("/admin/login");
+  await page.getByLabel("Username").fill("admin");
+  await page
+    .getByLabel("Password", { exact: true })
+    .fill(process.env.ADMIN_PASSWORD!);
+  const click = (name: string) =>
+    page.getByRole("button", { name, exact: true }).click();
+  await click("Sign in");
+  const audience = page.getByLabel("Menu for");
+  await audience.selectOption("EDITOR");
+  await click("Add link");
+  await page.getByLabel("Title").fill("TeamDocs");
+  await page.getByLabel("Destination").fill("/team-docs");
+  await page.locator("textarea").fill("Team handbook");
+  await expect(page.getByLabel("EDITOR", { exact: true })).toBeChecked();
+  for (const role of ["SUPER_ADMIN", "EDITOR"])
+    await page.getByLabel(role, { exact: true }).check();
+  await click("Save draft");
+  await expect(
+    page.getByRole("button", { name: "Edit TeamDocs" }),
+  ).toBeVisible();
+  await audience.selectOption("MEMBER");
+  await expect(page.getByRole("button", { name: "Edit TeamDocs" })).toHaveCount(
+    0,
+  );
+  await click("Preview");
+  await expect(page.getByRole("link", { name: "TeamDocs" })).toHaveCount(0);
+  const preview = page.getByRole("combobox", { name: "Preview as" });
+  await expect(preview).toHaveValue("MEMBER");
+  await expect(page.getByRole("heading", { name: "Sidebar" })).toHaveCount(0);
+  await preview.selectOption("EDITOR");
+  await expect(page.getByRole("link", { name: "TeamDocs" })).toHaveCount(1);
+  const previewUrl = page.url();
+  await page.setViewportSize({ width: 375, height: 812 });
+  await click("Preview menu");
+  await page.getByRole("link", { name: "TeamDocs" }).click();
+  await expect(page).toHaveURL(previewUrl);
+  await expect(
+    page.getByRole("button", { name: "Preview menu" }),
+  ).toHaveAttribute("aria-expanded", "false");
+  await page.setViewportSize({ width: 1280, height: 800 });
+  await expect(page.locator("#preview-content")).toContainText("Team handbook");
+  await expect(preview).toHaveValue("EDITOR");
+  await preview.selectOption("MEMBER");
+  await expect(page.getByText("Team handbook")).toHaveCount(0);
+
+  await expect(page.getByRole("link", { name: "TeamDocs" })).toHaveCount(0);
+  await page.reload();
+  await expect(preview).toHaveValue("");
+  await preview.selectOption("SUPER_ADMIN");
+  await expect(page.getByRole("link", { name: "TeamDocs" })).toHaveCount(1);
+  await click("Menus");
+  await click("Publish");
+  await expect(
+    page.getByRole("button", { name: "Publish", exact: true }),
+  ).toBeDisabled();
+  await page.context().clearCookies({ name: "access" });
+  await page.goto("/team-docs");
+  await expect(page.getByRole("link", { name: "TeamDocs" })).toBeVisible();
+  const guest = await browser.newPage();
+  await guest.goto("http://127.0.0.1:5189/team-docs");
+  await expect(
+    guest.getByRole("heading", { name: "Page unavailable" }),
+  ).toBeVisible();
+  const data = { username: "two_roles", password: crypto.randomUUID() };
+  const base = "http://127.0.0.1:5189";
+  expect(
+    (await guest.request.post(base + "/api/v1/auth/signup", { data })).status(),
+  ).toBe(201);
+  expect(
+    (await guest.request.post(base + "/api/v1/auth/login", { data })).status(),
+  ).toBe(200);
+  await guest.reload();
+  await expect(guest.getByRole("link", { name: "Account" })).toBeVisible();
+  await expect(
+    guest.getByRole("heading", { name: "Page unavailable" }),
+  ).toBeVisible();
+  await page.goto("/admin");
+  await click("Roles");
+  const account = page.locator("details").filter({ hasText: "two_roles" });
+  const summary = account.locator("summary");
+  await summary.click();
+  await expect(account.getByLabel("MEMBER", { exact: true })).toBeChecked();
+  await account.getByLabel("EDITOR", { exact: true }).check();
+  await account.getByRole("button", { name: "Save roles" }).click();
+  await expect(summary).toHaveText("two_roles · MEMBER, EDITOR");
+  await guest.reload();
+  await expect(guest.getByRole("link", { name: "TeamDocs" })).toBeVisible();
+  await summary.click();
+  await account.getByLabel("EDITOR", { exact: true }).uncheck();
+  await account.getByRole("button", { name: "Save roles" }).click();
+  await expect(summary).toHaveText("two_roles · MEMBER");
+  await guest.reload();
+  await expect(
+    guest.getByRole("heading", { name: "Page unavailable" }),
+  ).toBeVisible();
+  await expect(guest.getByRole("link", { name: "TeamDocs" })).toHaveCount(0);
+  await summary.click();
+  const removeUser = account.getByRole("button", { name: "Delete user" });
+  page.removeAllListeners("dialog");
+  page.once("dialog", (d) => d.dismiss());
+  await removeUser.click();
+  await expect(summary).toBeVisible();
+  page.once("dialog", (d) => d.accept());
+  await removeUser.click();
+  await expect(summary).toHaveCount(0);
+  expect((await guest.request.get(base + "/api/v1/auth/me")).status()).toBe(
+    401,
+  );
+  await guest.reload();
+  await expect(guest.getByRole("link", { name: "Login" })).toBeVisible();
+  await guest.close();
 });

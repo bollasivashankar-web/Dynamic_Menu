@@ -1,3 +1,4 @@
+import { PageSearch, publicPages } from "./Portal";
 import { render, fireEvent, cleanup } from "@testing-library/react";
 import { it, expect, afterEach } from "vitest";
 import { MemoryRouter } from "react-router-dom";
@@ -88,4 +89,81 @@ it("validates fields", () => {
     schema.safeParse({ ...item, parent_id: "", path: "javascript:void(0)" })
       .success,
   ).toBe(false);
+});
+
+it("searches published content without exposing restricted branches", () => {
+  const child = {
+    ...item,
+    title: "Lesson",
+    menu_id: "c",
+    path: "/lesson",
+    description: "Train a model",
+  };
+  const parent = {
+    ...child,
+    menu_id: "p",
+    path: "/",
+    title: "Start",
+    description: "",
+    children: [child],
+  };
+  expect(
+    publicPages([{ ...parent, required_permissions: ["staff"] }], []),
+  ).toEqual([]);
+  expect(publicPages([{ ...parent, is_visible: false }], [])).toEqual([]);
+  const v = render(
+    <MemoryRouter>
+      <PageSearch pages={publicPages([parent], [])} />
+    </MemoryRouter>,
+  );
+  const box = v.getByRole("searchbox");
+  fireEvent.change(box, { target: { value: "MODEL" } });
+  expect(v.getByRole("link").getAttribute("href")).toBe("/lesson");
+  fireEvent.keyDown(box, { key: "Escape" });
+  expect(v.queryByRole("link")).toBeNull();
+});
+
+it("hides the dropdown when every child is restricted", () => {
+  const v = view([
+    { ...item, children: [{ ...item, required_permissions: ["staff"] }] },
+  ]);
+  expect(v.queryByLabelText("Expand Example")).toBeNull();
+});
+it("renders numbered examples as lists and keeps ordinary prose intact", () => {
+  const v = render(
+    <PageContent text={"1. First\n2. Second\n\n1. Single line"} />,
+  );
+  expect(v.getAllByRole("listitem").map((i) => i.textContent)).toEqual([
+    "First",
+    "Second",
+  ]);
+  expect(v.getByText("1. Single line").tagName).toBe("P");
+});
+
+it("selects multiple roles and hides restricted branches from other audiences", async () => {
+  let saved: unknown;
+  const v = render(
+    <Editor
+      selection={{ item, parent: "", revision: 1 }}
+      items={[item]}
+      permissions={[]}
+      roles={["EDITOR", "MEMBER", "ADMIN"]}
+      close={() => {}}
+      save={(body) => (saved = body)}
+    />,
+  );
+  fireEvent.click(v.getByLabelText("EDITOR"));
+  fireEvent.click(v.getByLabelText("MEMBER"));
+  fireEvent.click(v.getByText("Save draft"));
+  await expect
+    .poll(() => saved)
+    .toMatchObject({ allowed_roles: ["EDITOR", "MEMBER"] });
+  const branch = {
+    ...item,
+    allowed_roles: ["EDITOR", "MEMBER"],
+    children: [item],
+  };
+  expect(publicPages([branch], [])).toEqual([]);
+  expect(publicPages([branch], [], ["ADMIN"])).toEqual([]);
+  expect(publicPages([branch], [], ["VIEWER", "MEMBER"])).toHaveLength(2);
 });

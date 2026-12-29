@@ -4,10 +4,13 @@ import os
 
 import redis
 from fastapi import HTTPException
+from pydantic import TypeAdapter, ValidationError
 
 from . import store as s
 from . import tree as t
-from .auth import Model
+from .policy import Model
+
+snapshot_rows = TypeAdapter(list[t.Node])
 
 depth = int(os.getenv("MAX_DEPTH", 64))
 if not 1 <= depth <= 100:
@@ -71,12 +74,20 @@ class MenuService:
             return []
         key = cachekey(snap)
         raw = cached("get", key)
+        rows = None
         if raw:
-            rows = json.loads(raw)
-        else:
+            try:
+                rows = [node.model_dump() for node in snapshot_rows.validate_json(raw)]
+            except ValidationError:
+                logging.warning(
+                    "Discarding malformed cached snapshot for %s", self.group
+                )
+        if rows is None:
             rows = self.rows(snap)
             cached("setex", key, 300, json.dumps(rows, default=int))
-        return t.build_menu_tree(rows, user.permissions if user else [])
+        return t.build_menu_tree(
+            rows, user.permissions if user else [], user.roles if user else ()
+        )
 
     def history(self, version):
         event = s.get(self.pk, f"V#{version:020d}")
@@ -89,12 +100,28 @@ class MenuService:
     ):
         if self.rev != expected:
             raise HTTPException(409, "Revision conflict. Reload and retry.")
+        guard = []
+        if data and data.get("allowed_roles"):
+            roles = data["allowed_roles"]
+            guard = s.role_guard(roles)
+            if len(roles) != len(set(roles)) or set(roles) - {
+                row["role"] for row in s.query("ROLE")
+            }:
+                raise HTTPException(422, "Unknown or duplicate role")
         rev = expected + 1
         stamp = s.now()
         head = self.head | dict(revision=rev)
         if action in ("rollback", "publish"):
             if source is not None:
                 head["draft"] = self.history(source)["snapshot"]
+                roles = {
+                    role
+                    for link in self.rows(head["draft"])
+                    for role in link.get("allowed_roles", [])
+                }
+                guard = s.role_guard(roles)
+                if guard and roles - {r["role"] for r in s.query("ROLE")}:
+                    raise HTTPException(409, "This version references a deleted role")
             head.update(live=head["draft"], published=rev)
         else:
             rows = self.rows()
@@ -117,7 +144,7 @@ class MenuService:
                     t.delete_menu_tree(rows, item, mode)
                 else:
                     values = t.Input.model_validate(
-                        {k: item[k] for k in t.Input.model_fields} | data
+                        {k: item[k] for k in t.Input.model_fields if k in item} | data
                     ).model_dump()
                     parent, order = values.pop("parent_id"), values.pop("display_order")
                     moving = parent != item["parent_id"]
@@ -171,7 +198,7 @@ class MenuService:
                     self.pk, cursor, event | dict(cursor=cursor, snapshot=head["live"])
                 )
             )
-        s.atomic(ops)
+        s.atomic(ops + guard)
         if head["published"] == rev and self.head["live"]:
             cached("delete", cachekey(self.head["live"]))
         return Result(revision=rev, published=int(head["published"]), menu_id=id)

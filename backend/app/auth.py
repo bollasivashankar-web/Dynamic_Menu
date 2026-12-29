@@ -2,7 +2,6 @@ import getpass
 import os
 import sys
 import time
-from typing import Annotated
 
 import jwt
 from argon2 import PasswordHasher
@@ -11,6 +10,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from pydantic import BaseModel, ConfigDict, Field
 
 from . import store as s
+from .policy import Model, Name, defaults
 
 router = APIRouter()
 secret = os.environ["JWT_SECRET"]
@@ -18,31 +18,6 @@ if len(secret) < 32:
     raise RuntimeError("JWT_SECRET must have at least 32 random characters")
 ph = PasswordHasher()
 dummy = ph.hash(s.uid())
-permissions = [
-    "menu." + x
-    for x in [
-        "read",
-        "create",
-        "update",
-        "delete",
-        "move",
-        "reorder",
-        "publish",
-        "rollback",
-    ]
-] + ["role.manage", "permission.manage", "audit.read"]
-defaults = {
-    "SUPER_ADMIN": permissions,
-    "ADMIN": permissions[:8] + ["audit.read"],
-    "EDITOR": permissions[:6],
-    "VIEWER": ["menu.read"],
-    "CUSTOM_ROLE": [],
-}
-Name = Annotated[str, Field(pattern=r"^[a-zA-Z0-9_-]{1,64}$")]
-
-
-class Model(BaseModel):
-    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
 
 
 class Login(BaseModel):
@@ -54,32 +29,78 @@ class Person(Model):
     version: int = Field(default=0, ge=0)
     username: Name
     role: Name
+    roles: list[Name] = Field(default_factory=list)
+
+    @classmethod
+    def from_row(cls, row):
+        return cls(
+            username=row["username"],
+            version=row.get("version", 0),
+            role=row["role"],
+            roles=row.get("roles", [row["role"]]),
+        )
 
 
 class Profile(Person):
     permissions: list[str]
 
-
-class Grant(Model):
-    version: int = Field(default=0, ge=0)
-    permissions: list[str]
-
-
-class Role(Grant):
-    role: Name
+    @property
+    def is_admin(self):
+        return bool({"ADMIN", "SUPER_ADMIN"}.intersection(self.roles))
 
 
-def add_user(name, role, password):
+def add_user(name, role, password, *, registration=False):
+    guard = s.role_guard([role])
     Person(username=name, role=role)
-    if not 8 <= len(password) <= 256 or not s.get("ROLE", role):
+    definition = s.get("ROLE", role)
+    if registration:
+        if definition.get("permissions") != []:
+            raise HTTPException(503, "Registration is temporarily unavailable")
+        guard.append(
+            {
+                "ConditionCheck": dict(
+                    TableName=s.table,
+                    Key=s.key("ROLE", role),
+                    ConditionExpression="attribute_exists(pk) AND size(#p) = :zero",
+                    ExpressionAttributeNames={"#p": "permissions"},
+                    ExpressionAttributeValues=s.encode({":zero": 0}),
+                )
+            }
+        )
+    if not 8 <= len(password) <= 256 or not definition:
         raise ValueError("Invalid role or password length (8–256)")
-    s.put("USER", name, dict(username=name, role=role, hash=ph.hash(password)), True)
+    data = dict(username=name, role=role, hash=ph.hash(password))
+    # Keep versions increasing across username reuse and reject the old cookies.
+    previous = s.get("USER_VERSION", name)
+    if previous:
+        data.update(version=previous["version"], password_id=s.uid())
+    guard.append(
+        {
+            "ConditionCheck": dict(
+                TableName=s.table,
+                Key=s.key("USER_VERSION", name),
+                **(
+                    dict(
+                        ConditionExpression="#v=:v",
+                        ExpressionAttributeNames={"#v": "version"},
+                        ExpressionAttributeValues=s.encode({":v": previous["version"]}),
+                    )
+                    if previous
+                    else dict(ConditionExpression="attribute_not_exists(pk)")
+                ),
+            )
+        }
+    )
+    s.atomic(
+        guard
+        + [s.write("USER", name, data, ConditionExpression="attribute_not_exists(pk)")]
+    )
 
 
 def init():
     s.setup()
     for role, values in defaults.items():
-        if not s.get("ROLE", role):
+        if not s.get("ROLE", role) and not s.get("ROLE_VERSION", role):
             s.put("ROLE", role, dict(role=role, permissions=values), True)
     name = os.getenv("ADMIN_USER", "admin")
     if not s.get("USER", name):
@@ -127,15 +148,14 @@ def profile(name, password_id=None):
     user = s.get("USER", name)
     if not user or user.get("password_id") != password_id:
         unauthorized()
-    role = s.get("ROLE", user["role"])
-    if not role:
-        unauthorized()
-    return Profile(
-        username=name,
-        role=user["role"],
-        permissions=role["permissions"],
-        version=user.get("version", 0),
-    )
+    person = Person.from_row(user)
+    grants = set()
+    for name in person.roles:
+        role = s.get("ROLE", name)
+        if not role:
+            unauthorized()
+        grants.update(role["permissions"])
+    return Profile(**person.model_dump(), permissions=sorted(grants))
 
 
 def claims(request, kind="access"):
@@ -177,7 +197,7 @@ def optional(request: Request):
 def require(*perms):
     def check(request: Request, user: Profile = Depends(current)):
         # Existing editor and custom roles may still carry write grants.
-        if request.method != "GET" and user.role not in {"ADMIN", "SUPER_ADMIN"}:
+        if request.method != "GET" and not user.is_admin:
             raise HTTPException(403, "Administrator access required")
         if not set(perms) <= set(user.permissions):
             raise HTTPException(403, "Permission denied")
@@ -190,6 +210,23 @@ def limit_attempts(request):
     bucket = f"{request.client.host}#{int(time.time()) // 60}"
     if int(s.increment("LIMIT", bucket, 120)) > 30:
         raise HTTPException(429, "Try again in one minute")
+
+
+class Signup(Login):
+    model_config = ConfigDict(extra="forbid")
+    password: str = Field(min_length=8, max_length=256)
+
+
+@router.post("/auth/signup", status_code=201)
+def signup(body: Signup, request: Request) -> bool:
+    limit_attempts(request)
+    try:
+        add_user(body.username, "MEMBER", body.password, registration=True)
+    except HTTPException as exc:
+        if exc.status_code == 409 and s.get("USER", body.username):
+            raise HTTPException(409, "Choose another username") from exc
+        raise
+    return True
 
 
 @router.post("/auth/login")
@@ -244,6 +281,30 @@ def logout(request: Request, response: Response) -> bool:
     return True
 
 
+class SessionStatus(BaseModel):
+    user: Profile | None
+    signup_enabled: bool
+
+
+@router.get("/auth/status")
+def status(request: Request, user=Depends(optional)) -> SessionStatus:
+    if user is None and request.cookies.get("refresh"):
+        # Only prompt the client to rotate a session that can still be renewed.
+        try:
+            data = claims(request, "refresh")
+            profile(data["sub"], data.get("password_id"))
+        except HTTPException as error:
+            if error.status_code != 401:
+                raise
+        else:
+            unauthorized()
+    return SessionStatus(
+        user=user,
+        signup_enabled=user is None
+        and s.get("ROLE", "MEMBER").get("permissions") == [],
+    )
+
+
 @router.get("/auth/me")
 def me(user=Depends(current)) -> Profile:
     return user
@@ -259,7 +320,7 @@ class PasswordChange(BaseModel):
 def replace_password(row, password):
     if not 8 <= len(password) <= 256:
         raise ValueError("Password must be 8 to 256 characters")
-    checked_update(
+    s.checked_update(
         "USER",
         row["username"],
         row | {"hash": ph.hash(password), "password_id": s.uid()},
@@ -283,87 +344,6 @@ def change_password(
         raise HTTPException(403, "Current password is incorrect")
     replace_password(row, body.new_password)
     return logout(request, response)
-
-
-@router.get("/permissions")
-def catalogue(user=Depends(current)) -> list[str]:
-    return permissions
-
-
-@router.get("/roles")
-def roles(user=require("role.manage")) -> list[Role]:
-    return s.query("ROLE")
-
-
-@router.get("/roles/{role_id}/permissions")
-def role_details(role_id: Name, user=require("role.manage")) -> Role:
-    row = s.get("ROLE", role_id)
-    if not row:
-        raise HTTPException(404, "Role missing")
-    return row
-
-
-def checked_update(partition, key, row, version):
-    row = row | {"version": version + 1}
-    s.atomic(
-        [
-            s.write(
-                partition,
-                key,
-                row,
-                ConditionExpression="attribute_exists(pk) AND (#v=:v OR (attribute_not_exists(#v) AND :v=:zero))",
-                ExpressionAttributeNames={"#v": "version"},
-                ExpressionAttributeValues=s.encode({":v": version, ":zero": 0}),
-            )
-        ]
-    )
-    return row
-
-
-def save_role(role, values, new, version=0):
-    if role == "SUPER_ADMIN" or set(values) - set(permissions):
-        raise HTTPException(422, "Protected role or unknown permission")
-    if not new and not s.get("ROLE", role):
-        raise HTTPException(404, "Role missing")
-    row = dict(role=role, permissions=sorted(set(values)))
-    if not new:
-        return checked_update("ROLE", role, row, version)
-    s.put("ROLE", role, row, new)
-    return row
-
-
-@router.post("/roles", status_code=201)
-def create(body: Role, user=require("role.manage", "permission.manage")) -> Role:
-    return save_role(body.role, body.permissions, True)
-
-
-@router.put("/roles/{role_id}")
-@router.put("/roles/{role_id}/permissions")
-def update(
-    role_id: Name, body: Grant, user=require("role.manage", "permission.manage")
-) -> Role:
-    return save_role(role_id, body.permissions, False, body.version)
-
-
-@router.get("/users")
-def users(user=require("role.manage")) -> list[Person]:
-    return [
-        Person(username=u["username"], role=u["role"], version=u.get("version", 0))
-        for u in s.query("USER")
-    ]
-
-
-@router.put("/users/{username}")
-def assign(
-    username: Name, body: Person, user=require("role.manage", "permission.manage")
-) -> Person:
-    row = s.get("USER", username)
-    if not row or not s.get("ROLE", body.role) or username != body.username:
-        raise HTTPException(422, "Invalid user or role")
-    if "SUPER_ADMIN" in [row["role"], body.role] or username == user.username:
-        raise HTTPException(403, "Protected user")
-    checked_update("USER", username, row | {"role": body.role}, body.version)
-    return body.model_copy(update={"version": body.version + 1})
 
 
 if __name__ == "__main__":
