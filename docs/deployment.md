@@ -5,19 +5,19 @@
 | Variable | Value |
 |---|---|
 | APP_ENV | development or testing uses DYNAMODB_ENDPOINT and dummy local signing values. staging and production use the AWS SDK credential chain and Secure cookies |
-| DYNAMODB_ENDPOINT | http://127.0.0.1:8100 for native development. Compose uses http://db:8000. Omit on AWS |
+| DYNAMODB_ENDPOINT | http://127.0.0.1:8100 for native development. compose.local.yml uses http://db:8000. Omit on AWS |
 | TABLE_NAME | Menus by default. Use different tables or AWS accounts per environment |
 | TENANT | DEFAULT or a stable single deployment identifier without # |
 | AWS_REGION | us-east-1 by default |
 | REDIS_URL | optional redis://127.0.0.1:6381/0 locally. Use a private rediss:// endpoint with authentication on AWS or omit |
 | JWT_SECRET | required independent random secret per environment, minimum 32 characters |
 | ADMIN_USER, ADMIN_PASSWORD | initial bootstrap only. Default username admin. Password 8 to 256 characters or interactive input |
-| ORIGIN | exact browser origin without trailing slash, required. Native http://127.0.0.1:5173, Compose http://127.0.0.1:8080 |
+| ORIGIN | exact browser origin without trailing slash, required. Native http://127.0.0.1:5173, default Compose http://localhost:8080 |
 | MAX_DEPTH | 64 by default, range 1–100. Do not reduce below existing tree depth |
 
 ## AWS setup (operator runbook, untested on AWS)
 
-Use an isolated staging account first. Install AWS CLI v2 and use an authenticated provisioning profile. Use the Python environment from README. Do this from a clean checkout without a development .env because the API reads dotenv defaults. The local Compose file explicitly targets DynamoDB Local.
+Use an isolated staging account first. Install AWS CLI v2 and use an authenticated provisioning profile. Use the Python environment from README. Do this from a clean checkout without a development .env because the API reads dotenv defaults. Default Compose targets AWS. Only compose.local.yml uses DynamoDB Local.
 
 1. Choose a region, HTTPS hostname, account and dedicated existing EC2 instance role. Use a private Linux Docker host behind a TLS load balancer with inbound app traffic restricted to that balancer. Give the provisioning principal CreateTable, DescribeTable, DescribeTimeToLive, UpdateTimeToLive, UpdateContinuousBackups and data-plane permissions on the chosen table. The operator attaching the policy needs iam:PutRolePolicy. Set these variables in PowerShell, replacing the example hostname and role.
 

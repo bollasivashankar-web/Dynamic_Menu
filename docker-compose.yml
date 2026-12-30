@@ -1,43 +1,47 @@
+name: dynamicmenu-aws
 services:
-  db:
-    image: amazon/dynamodb-local:latest
-    user: root
-    command: "-jar DynamoDBLocal.jar -sharedDb -dbPath /data"
-    volumes: ["dbdata:/data"]
-    ports: ["127.0.0.1:8100:8000"]
-  redis:
-    image: redis:7-alpine
-    ports: ["127.0.0.1:6381:6379"]
-  init:
-    build: ./backend
-    env_file: .env
-    environment: &local
-      APP_ENV: development
-      DYNAMODB_ENDPOINT: http://db:8000
-      REDIS_URL: redis://redis:6379/0
-      ORIGIN: http://127.0.0.1:8080
-    command: python -m app.auth
-    depends_on: [db,redis]
   api:
     build: ./backend
-    env_file: .env
+    volumes:
+      - type: bind
+        source: ${LOCALAPPDATA:-${HOME}}/AI-Knowledge/docker-session
+        target: /run/aws
+        read_only: true
+        bind:
+          create_host_path: false
+    configs:
+      - source: aws_config
+        target: /run/aws-config
     environment:
-      <<: *local
-      ADMIN_PASSWORD: ""
-    depends_on:
-      init:
-        condition: service_completed_successfully
+      APP_ENV: staging
+      AWS_CONFIG_FILE: /run/aws-config
+      AWS_EC2_METADATA_DISABLED: "true"
+      AWS_REGION: us-east-1
+      TABLE_NAME: DynamicMenuDev
+      TENANT: DEFAULT
+      ORIGIN: http://localhost:8080
+      EXTRA_LOCAL_ORIGIN: http://127.0.0.1:8080
+      JWT_SECRET: ${JWT_SECRET:?Set JWT_SECRET in .env}
+      REDIS_URL: redis://redis:6379/0
+    ports: ["127.0.0.1:8010:8000"]
+    depends_on: [redis]
     healthcheck:
       test: ["CMD","python","-c","import urllib.request; urllib.request.urlopen('http://localhost:8000/health')"]
-      interval: 5s
-      timeout: 4s
-      retries: 15
-    ports: ["127.0.0.1:8010:8000"]
+      interval: 30s
+      start_period: 20s
+      start_interval: 2s
+      timeout: 10s
+      retries: 5
+  redis:
+    image: redis:7-alpine
   web:
     build: ./frontend
     depends_on:
       api:
         condition: service_healthy
     ports: ["127.0.0.1:8080:80"]
-volumes:
-  dbdata:
+configs:
+  aws_config:
+    content: |
+      [default]
+      credential_process = /bin/cat /run/aws/session.json

@@ -1,0 +1,3 @@
+# Compatibility entry point. The AWS stack is now the default.
+include: [docker-compose.yml]
+name: dynamicmenu-aws

@@ -2,9 +2,16 @@
 
 Manage navigation groups in a React workspace. Create links, nest or reorder branches, edit permissions and preview drafts before publishing. A separate website renders the current published tree. No starter links are inserted. Internal destinations render a basic page using the title and description. Integrate DynamicMenu into your own route components for richer pages.
 
-## Start locally
+## Start from VS Code with AWS DynamoDB
 
-Use Docker Desktop in Linux container mode with Compose v2. From the repository root in PowerShell, generate local secrets once if there is no .env. The existing local installation already has this file.
+Docker Compose defaults to the **DynamicMenuDev** table in **us-east-1**.
+The table must already exist. Normal startup never seeds accounts or publishes menus.
+AWS usage charges apply. Use a dedicated, table-scoped temporary AWS profile
+named customer-app. See [deployment](docs/deployment.md) for IAM permissions.
+
+Use Docker Desktop with Linux containers, recent Compose v2 or later, Python
+3.11+ and AWS CLI v2. Open this folder in VS Code. From PowerShell, generate
+local secrets once if there is no .env. The existing installation already has it.
 
 ```powershell
 if (!(Test-Path .env)) {
@@ -15,18 +22,37 @@ if (!(Test-Path .env)) {
   }
   (Get-Content .env.example) -replace '^JWT_SECRET=$',("JWT_SECRET="+(New-MenuSecret)) -replace '^ADMIN_PASSWORD=$',("ADMIN_PASSWORD="+(New-MenuSecret)) | Set-Content -Encoding ascii .env
 }
-docker compose up -d --build
-docker compose ps
+aws login --profile customer-app
+python start-aws.py --watch
 ```
 
-Open [sign in](http://127.0.0.1:8080/admin/login), [website](http://127.0.0.1:8080/) or [API reference](http://127.0.0.1:8010/docs). Use 127.0.0.1 consistently for cookies and origin checks. Sign in with ADMIN_USER (admin) and ADMIN_PASSWORD from the ignored .env. Initialization creates the Menus table, roles and first administrator once. Changing ADMIN_PASSWORD later does not reset an existing password. To change your password, sign in, open Settings and enter the current password and the new password twice. All sessions end immediately. Use your new password from then on. The bootstrap value in .env is not updated by Settings. To add a user, run `docker compose exec api python -m app.auth alice VIEWER` and enter at least 8 characters at the prompt. Assign roles under Roles and configure grants under Permissions.
+After signing in you can press **Ctrl+Shift+B** in VS Code instead of running
+the Python command. Keep the task running to refresh temporary credentials.
+Open [the website](http://localhost:8080/) or [sign in](http://localhost:8080/admin/login)
+with your migrated credentials. Use the same hostname throughout a session.
+Port 8081 is retired. The bootstrap password in .env does not reset any account.
+
+The launcher uses docker compose up -d --build --wait. While a session is valid,
+you can also run `docker compose up -d --build` directly. The launcher writes a
+temporary credential file outside the repo under %LOCALAPPDATA%/AI-Knowledge/docker-session
+(or ~/AI-Knowledge/docker-session). Protect this directory. Only the API mounts
+it read-only. If AWS login expires, sign in again and rerun the task. Stop the
+task with Ctrl+C and use `docker compose down` to stop the stack. The DynamoDB
+table remains in AWS. No automatic fallback to local storage occurs.
+
+## Edit navigation
 
 1. Select a group or use + to name a new one. Its first save registers it.
 2. Choose Add link. Give it a title, slug and internal path or absolute HTTPS address. Icons use Lucide names. Use the row + button for children.
 3. Drag a grip to a sibling position or onto ↳ to nest. Alternatively edit Parent and Position. A branch moves as a unit. When deleting a branch choose promote or recursive and confirm.
 4. Check Preview and Publish. Open View website in a separate tab. Use a private window for anonymous visibility. The rollback API restores both live navigation and draft. Unsaved edits and the prior working draft are not merged.
 
-Stop with `docker compose stop`, resume with `docker compose start` or `docker compose up -d`. DynamoDB Local uses a named volume. Removing that volume destroys local data.
+## Optional local database
+
+Stop the AWS task and stack first. Run `docker compose -f compose.local.yml up -d --build`
+and use http://127.0.0.1:8080/. This separate stack uses the original named volume.
+To return to AWS, run `docker compose -f compose.local.yml stop` then Ctrl+Shift+B.
+The two databases do not sync. Never remove the volume if you need local data.
 
 ## Create an account
 
@@ -61,7 +87,7 @@ In **Permissions**, expand the role, choose **Delete role** and confirm its name
 Use Python 3.12 and Node 24+ with npm. Keep .env as above. Start in the repository root. Development Vite uses 5173 and proxies to 8000. The Compose web and API pair use 8080 and 8010.
 
 ```powershell
-docker compose up -d db redis
+docker compose -f compose.local.yml up -d db redis
 py -3.12 -m venv .venv
 $env:Path=(Resolve-Path .venv/Scripts).Path+';'+$env:Path
 python -m pip install -r backend/requirements-dev.txt -c backend/constraints.txt
@@ -89,7 +115,7 @@ Set-Location frontend
 npm.cmd run dev -- --host 127.0.0.1 --strictPort
 ```
 
-Visit http://127.0.0.1:5173/ for the public menu. Choose Sign in to open the workspace. Signed-out visits to /admin return to the homepage. Compose forces local endpoints. In native development set REDIS_URL empty to disable caching.
+Visit http://127.0.0.1:5173/ for the public menu. Choose Sign in to open the workspace. Signed-out visits to /admin return to the homepage. Only compose.local.yml forces local endpoints. In native development set REDIS_URL empty to disable caching.
 
 ## Project map
 
@@ -114,7 +140,7 @@ See [architecture](docs/architecture.md), [database](docs/database-design.md), [
 
 ## Troubleshooting
 
-- Startup failure – check `docker compose logs init api`, Docker Linux engine, .env values, ports and free space. Local DynamoDB listens on 8100, Redis on 6381. Initialize again with `docker compose run --rm init`.
+- Startup failure – run `docker compose logs api` and verify Docker Desktop and AWS login. For tests use DynamoDB Local on port 8100 and Redis on 6381.
 - 401 or 403 – check origin, cookies, username and role. Login is limited to 30 attempts per source per minute. Behind an untrusted proxy that counter may be shared.
 - 409 – close any stale editor, load the latest draft and reapply the change. Never force the revision.
 - 422 – check URL type, slug, parent, depth and If-Match. If public links are missing check publication, visibility, activation and permissions on every ancestor.

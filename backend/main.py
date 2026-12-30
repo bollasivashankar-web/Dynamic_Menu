@@ -11,10 +11,14 @@ from pydantic import ValidationError
 from app import access, api, auth, store
 
 app = FastAPI(title="Dynamic Menu", version="1.0")
-origin = os.environ["ORIGIN"]
+origins = [os.environ["ORIGIN"]]
+if os.getenv("EXTRA_LOCAL_ORIGIN") == "http://127.0.0.1:8080" and origins == [
+    "http://localhost:8080"
+]:
+    origins.append("http://127.0.0.1:8080")
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=[origin],
+    allow_origins=origins,
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -25,7 +29,7 @@ app.add_middleware(
 async def guard(request: Request, call_next):
     if request.method not in ("GET", "HEAD", "OPTIONS") and request.headers.get(
         "origin"
-    ) not in (None, origin):
+    ) not in (None, *origins):
         return JSONResponse({"detail": "Invalid origin"}, 403)
     response = await call_next(request)
     response.headers["Cache-Control"] = "no-store"
